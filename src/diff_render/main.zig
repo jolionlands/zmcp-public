@@ -74,7 +74,7 @@ const tool_table = [_]mcp.ToolDef{
         \\{
         \\  "type": "object",
         \\  "properties": {
-        \\    "repo": { "type": "string", "description": "Absolute path to the git repo root." },
+        \\    "repo": { "type": "string", "description": "Path to the git repo root; must resolve (symlinks followed) inside ZMCP_DIFF_ROOT (default: server cwd) unless the operator sets ZMCP_DIFF_ALLOW_ANY_REPO=1." },
         \\    "path": { "type": "string", "description": "Repo-relative file path." },
         \\    "old_rev": { "type": "string", "description": "Old revision, e.g. HEAD~1 or a sha." },
         \\    "new_rev": { "type": "string", "description": "New revision. Default HEAD." },
@@ -220,6 +220,25 @@ fn confineFile(alloc: std.mem.Allocator, io: Io, root_arg: ?[]const u8, path: []
     return alloc.dupe(u8, real);
 }
 
+/// Canonicalise a repo directory and require it to live inside `root`
+/// (canonical; default cwd). Fails closed. Result is allocated from `alloc`.
+fn confineRepo(alloc: std.mem.Allocator, io: Io, root_arg: ?[]const u8, repo: []const u8) ![]u8 {
+    if (repo.len == 0 or std.mem.indexOfScalar(u8, repo, 0) != null) return error.InvalidPath;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.heap.ArenaAllocator.init(alloc);
+    defer tmp.deinit();
+    const a = tmp.allocator();
+    const root = cwd.realPathFileAlloc(io, root_arg orelse ".", a) catch return error.RootNotAccessible;
+    const joined = if (std.fs.path.isAbsolute(repo)) repo else try std.fs.path.join(a, &.{ root, repo });
+    const real = try cwd.realPathFileAlloc(io, joined, a);
+    const inside = std.mem.eql(u8, real, root) or
+        (std.mem.startsWith(u8, real, root) and (root[root.len - 1] == std.fs.path.sep or real[root.len] == std.fs.path.sep));
+    if (!inside) return error.OutsideRoot;
+    const st = try cwd.statFile(io, real, .{});
+    if (st.kind != .directory) return error.InvalidPath;
+    return alloc.dupe(u8, real);
+}
+
 fn confineMsg(alloc: std.mem.Allocator, which: []const u8, err: anyerror) ![]const u8 {
     return switch (err) {
         error.OutsideRoot => std.fmt.allocPrint(alloc, "error: {s} is outside ZMCP_DIFF_ROOT (default: the server's working directory)", .{which}),
@@ -318,13 +337,27 @@ fn handleDiffGitShow(alloc: std.mem.Allocator, io: Io, args: std.json.Value) !mc
     if (repo.len == 0 or std.mem.indexOfScalar(u8, repo, 0) != null)
         return .{ .text = "error: invalid repo", .is_error = true };
 
+    var repo_dir: []const u8 = repo;
+    const any_repo = if (envOwned(alloc, "ZMCP_DIFF_ALLOW_ANY_REPO")) |v| std.mem.eql(u8, v, "1") else false;
+    if (!any_repo) {
+        const root_env = envOwned(alloc, "ZMCP_DIFF_ROOT");
+        const root: ?[]const u8 = if (root_env) |r| (if (r.len > 0) r else null) else null;
+        repo_dir = confineRepo(alloc, io, root, repo) catch |e| return .{
+            .text = switch (e) {
+                error.OutsideRoot => "error: repo is outside ZMCP_DIFF_ROOT (default: the server's working directory; ZMCP_DIFF_ALLOW_ANY_REPO=1 lifts this)",
+                else => try std.fmt.allocPrint(alloc, "error: cannot use repo: {s}", .{@errorName(e)}),
+            },
+            .is_error = true,
+        };
+    }
+
     // Specs start with a validated rev (never '-'), so they cannot parse as options.
     const old_spec = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ old_rev, path });
     const new_spec = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ new_rev, path });
 
-    const old_res = try runCapture(alloc, io, &.{ "git", "show", "--no-ext-diff", "--no-textconv", old_spec, "--" }, repo);
+    const old_res = try runCapture(alloc, io, &.{ "git", "show", "--no-ext-diff", "--no-textconv", old_spec, "--" }, repo_dir);
     if (!isExitedZero(old_res.term)) return .{ .text = if (old_res.stderr.len > 0) old_res.stderr else old_res.stdout, .is_error = true };
-    const new_res = try runCapture(alloc, io, &.{ "git", "show", "--no-ext-diff", "--no-textconv", new_spec, "--" }, repo);
+    const new_res = try runCapture(alloc, io, &.{ "git", "show", "--no-ext-diff", "--no-textconv", new_spec, "--" }, repo_dir);
     if (!isExitedZero(new_res.term)) return .{ .text = if (new_res.stderr.len > 0) new_res.stderr else new_res.stdout, .is_error = true };
 
     const raw_ext = if (std.mem.lastIndexOfScalar(u8, path, '.')) |dot| path[dot + 1 ..] else "txt";
@@ -439,4 +472,53 @@ test "temp files are unpredictable and exclusively created" {
     try writeTempFile(io, p1, "one");
     defer std.Io.Dir.deleteFileAbsolute(io, p1) catch {};
     try std.testing.expectError(error.PathAlreadyExists, writeTempFile(io, p1, "two"));
+}
+
+test "confineRepo enforces root, symlinks and prefix boundary" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/repo");
+    try tmp.dir.createDirPath(io, "root-evil/repo");
+    try tmp.dir.createDirPath(io, "outside/repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/file", .data = "x" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const base = buf[0..n];
+    const root = try std.fmt.allocPrint(gpa, "{s}/root", .{base});
+    defer gpa.free(root);
+    const out = try std.fmt.allocPrint(gpa, "{s}/outside", .{base});
+    defer gpa.free(out);
+    try tmp.dir.symLink(io, out, "root/link_out", .{ .is_directory = true });
+    const in_target = try std.fmt.allocPrint(gpa, "{s}/repo", .{root});
+    defer gpa.free(in_target);
+    try tmp.dir.symLink(io, in_target, "root/link_in", .{ .is_directory = true });
+
+    const ok = try confineRepo(gpa, io, root, "repo");
+    defer gpa.free(ok);
+    try std.testing.expect(std.mem.endsWith(u8, ok, "/root/repo"));
+    const ok2 = try confineRepo(gpa, io, root, "link_in");
+    defer gpa.free(ok2);
+    try std.testing.expect(std.mem.endsWith(u8, ok2, "/root/repo"));
+    try std.testing.expectError(error.OutsideRoot, confineRepo(gpa, io, root, "link_out/repo"));
+    try std.testing.expectError(error.OutsideRoot, confineRepo(gpa, io, root, "link_out"));
+    try std.testing.expectError(error.OutsideRoot, confineRepo(gpa, io, root, "../root-evil/repo"));
+    try std.testing.expectError(error.OutsideRoot, confineRepo(gpa, io, root, "/"));
+    try std.testing.expectError(error.InvalidPath, confineRepo(gpa, io, root, ""));
+    try std.testing.expectError(error.InvalidPath, confineRepo(gpa, io, root, "file"));
+    try std.testing.expectError(error.FileNotFound, confineRepo(gpa, io, root, "missing"));
+}
+
+test "diff_git_show refuses a repo outside the root" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var map: std.json.ObjectMap = .{};
+    try map.put(arena, "repo", .{ .string = "/" });
+    try map.put(arena, "path", .{ .string = "a.zig" });
+    try map.put(arena, "old_rev", .{ .string = "HEAD" });
+    const r = try handleDiffGitShow(arena, std.testing.io, .{ .object = map });
+    try std.testing.expect(r.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "outside ZMCP_DIFF_ROOT") != null);
 }

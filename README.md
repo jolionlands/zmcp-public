@@ -83,6 +83,7 @@ unless the description says "needs".
 | Server | Description |
 |---|---|
 | `zmcp-github` | GitHub REST and GraphQL with tool and parameter names matching the official GitHub MCP server. See [zmcp-github](#zmcp-github) |
+| `zmcp-gitlab` | GitLab REST v4 (`GITLAB_TOKEN`, `GITLAB_URL` for self-hosted): projects, issues, merge requests and diffs, pipelines, job logs, files, search. Creating issues/notes/MRs needs `ZMCP_GITLAB_ALLOW_WRITE=1`; merging also `ZMCP_GITLAB_ALLOW_DESTRUCTIVE=1`. Not run against a live GitLab |
 | `zmcp-git` | Local git: status, diffs, log, show, add, commit, reset, branch, checkout. No push, force or clean; arguments cannot become flags |
 | `zmcp-ripgrep` | ripgrep search, file listing and match counts with capped output |
 | `zmcp-ast-grep` | AST-aware search and rewrite via the ast-grep CLI |
@@ -103,6 +104,10 @@ unless the description says "needs".
 | `zmcp-redis` | Native RESP2 client (`REDIS_URL`): get, list (SCAN), ttl, type, hgetall. set/delete need `ZMCP_REDIS_ALLOW_WRITE=1`. Plain TCP only, no TLS |
 | `zmcp-docker` | Docker CLI: ps, images, logs, inspect, stats, compose. Start/stop/restart need `ZMCP_DOCKER_ALLOW_WRITE=1`. `inspect` redacts secret-named `Env` entries and URL passwords |
 | `zmcp-kubernetes` | kubectl: get, describe, logs, top, events, rollout status, context. Apply/delete/scale/restart need `ZMCP_KUBERNETES_ALLOW_WRITE=1`; no exec or port-forward. `describe` of Secrets is refused; values are redacted in `get`, and scrubbed heuristically in `describe` and `logs` (name-based, not a guarantee) |
+| `zmcp-terraform` | Terraform/OpenTofu registry search and provider/module docs (`ZMCP_TERRAFORM_REGISTRY`), plus local `fmt` and `validate` confined to `ZMCP_TERRAFORM_ROOT`. `plan` needs `ZMCP_TERRAFORM_ALLOW_PLAN=1`; apply, destroy, import and state are never exposed. Registry endpoints not tested live |
+| `zmcp-observability` | Read-only Prometheus (`PROMETHEUS_URL`), Grafana (`GRAFANA_URL` + `GRAFANA_TOKEN`) and Sentry (`SENTRY_AUTH_TOKEN` + `SENTRY_ORG`) in one binary; a backend's tools appear only when it is configured. Queries are summarised compactly. Grafana and Sentry not run against live instances |
+| `zmcp-sysinfo` | System overview, processes (cmdlines only on request, secrets redacted), listening ports mapped to processes, disk usage, largest files under `ZMCP_SYSINFO_ROOT`. `sys_kill` needs `ZMCP_SYSINFO_ALLOW_KILL=1`. Linux only except `sys_largest` |
+| `zmcp-secretscan` | Pre-commit / pre-share secret scanner over a directory (confined to `ZMCP_SECRETSCAN_ROOT`) or text: cloud keys, tokens, private keys, JWTs, URL credentials, high-entropy assignments. Findings never include the secret itself. Read-only |
 | `zmcp-aws` | AWS CLI behind an allowlist of read operations; secret-returning calls blocked, output redacted. Writes need `ZMCP_AWS_ALLOW_WRITE=1`, destructive calls also `ZMCP_AWS_ALLOW_DESTRUCTIVE=1`. Tested with fakes and awscli v1 only |
 
 ### Files, memory and productivity
@@ -110,6 +115,7 @@ unless the description says "needs".
 | Server | Description |
 |---|---|
 | `zmcp-fs` | Filesystem operations beyond a host's built-ins. Mutating tools refuse `..` and absolute paths outside the working directory unless `allow_outside=true` or `ZMCP_FS_ALLOW_OUTSIDE=1`; symlinks are not resolved |
+| `zmcp-archive` | Inspect zip, tar, tar.gz, tar.xz and tar.zst (incl. wheels, jars, crates) without extracting: list, read one entry, search names or contents. Zip-slip and zip-bomb defences; `archive_extract` needs `ZMCP_ARCHIVE_ALLOW_WRITE=1`, never overwrites, and is confined to `ZMCP_ARCHIVE_ROOT` |
 | `zmcp-pdf` | Pure-Zig PDF text extraction: info, page text, search. Encrypted and scanned PDFs are reported, not read. Confined to `ZMCP_PDF_ROOT` |
 | `zmcp-memory` | Knowledge-graph memory (entities, relations, observations), JSONL-compatible with the reference server |
 | `zmcp-hippo` | Wrapper over the `hippo` CLI (graph and temporal vector memory). Set `HIPPO_BIN` / `HIPPO_DIR`; admin and daemon commands are not exposed |

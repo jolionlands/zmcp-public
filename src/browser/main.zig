@@ -12,7 +12,8 @@
 //!                                    WARNING: that drives the user's logged-in profile
 //!   ZMCP_BROWSER_ALLOW_LOCAL=1       allow navigating to loopback / private hosts
 //!   ZMCP_BROWSER_ALLOW_ORIGINS=a,b   only navigate to these origins/hosts (https://x.com, x.com, *.x.com)
-//!   ZMCP_BROWSER_NO_EVAL=1           disable browser_evaluate
+//!   ZMCP_BROWSER_ALLOW_EVAL=1        enable browser_evaluate (arbitrary page JavaScript; OFF by default)
+//!   ZMCP_BROWSER_NO_EVAL=1           hard-disable browser_evaluate (wins over ALLOW_EVAL)
 //!
 //! Page text is untrusted: every tool that returns page content prefixes it
 //! with a reminder.
@@ -99,7 +100,7 @@ pub const tool_table = [_]mcp.ToolDef{
     // (same reach as click/type), so it is not destructive either.
     .{
         .name = "browser_evaluate",
-        .description = "Run JS in the page (with ref, `el` is the element); truncated",
+        .description = "Run page JS (ref: `el`); OFF unless ZMCP_BROWSER_ALLOW_EVAL=1",
         .input_schema_json = "{\"type\":\"object\",\"properties\":{\"expression\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"}},\"required\":[\"expression\"]}",
         .handler = tools.evaluate,
     },
@@ -152,6 +153,7 @@ fn envFlag(env: *const std.process.Environ.Map, key: []const u8) bool {
 pub fn settingsFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !bmod.Settings {
     var s: bmod.Settings = .{};
     s.allow_local = envFlag(env, "ZMCP_BROWSER_ALLOW_LOCAL");
+    s.allow_eval = envFlag(env, "ZMCP_BROWSER_ALLOW_EVAL");
     s.no_eval = envFlag(env, "ZMCP_BROWSER_NO_EVAL");
     s.attach = envFlag(env, "ZMCP_BROWSER_ATTACH");
     if (env.get("CDP_URL")) |u| if (u.len > 0) {
@@ -211,19 +213,20 @@ test "settingsFromEnv" {
     defer env.deinit();
     try env.put("ZMCP_BROWSER_ALLOW_LOCAL", "1");
     try env.put("ZMCP_BROWSER_NO_EVAL", "1");
+    try env.put("ZMCP_BROWSER_ALLOW_EVAL", "1");
     try env.put("ZMCP_BROWSER_ALLOW_ORIGINS", "https://a.com,b.org");
     try env.put("ZMCP_BROWSER_NO_SANDBOX", "1");
     try env.put("CDP_URL", "http://127.0.0.1:9333");
     const s = try settingsFromEnv(testing.allocator, &env);
     defer testing.allocator.free(s.origins);
-    try testing.expect(s.allow_local and s.no_eval and s.launch.no_sandbox);
+    try testing.expect(s.allow_local and s.no_eval and s.allow_eval and s.launch.no_sandbox);
     try testing.expect(!s.attach and !s.launch.headed);
     try testing.expectEqual(@as(usize, 2), s.origins.len);
     try testing.expectEqualStrings("http://127.0.0.1:9333", s.cdp_url);
     var env2: std.process.Environ.Map = .init(testing.allocator);
     defer env2.deinit();
     const d = try settingsFromEnv(testing.allocator, &env2);
-    try testing.expect(!d.allow_local and !d.no_eval and !d.attach and !d.launch.no_sandbox);
+    try testing.expect(!d.allow_local and !d.no_eval and !d.allow_eval and !d.attach and !d.launch.no_sandbox);
 }
 
 // ------------------------------------------------ scripted fake CDP endpoint
@@ -437,6 +440,11 @@ test "e2e (fake CDP): type, press key, console, network, evaluate, resize, scree
     const none = try tools.network(a, io, try h.args("{\"index\":99}"));
     try testing.expect(none.is_error);
 
+    const ev0 = try tools.evaluate(a, io, try h.args("{\"expression\":\"1+1\"}"));
+    try testing.expect(ev0.is_error);
+    try testing.expect(std.mem.indexOf(u8, ev0.text, "ZMCP_BROWSER_ALLOW_EVAL") != null);
+    bmod.g.settings.allow_eval = true;
+    defer bmod.g.settings.allow_eval = false;
     const ev = try tools.evaluate(a, io, try h.args("{\"expression\":\"1+1\"}"));
     try testing.expectEqualStrings("2", ev.text);
     const ev2 = try tools.evaluate(a, io, try h.args("{\"expression\":\"({a:[1,2]})\"}"));
@@ -594,6 +602,7 @@ test "real Chrome smoke: navigate, evaluate, snapshot, type, click, console, scr
     defer env.deinit();
     const bin = env.get("ZMCP_BROWSER_TEST_BIN") orelse return error.SkipZigTest;
     bmod.g = .{ .gpa = testing.allocator, .io = testing.io, .env = &env };
+    bmod.g.settings.allow_eval = true;
     bmod.g.settings.launch = .{ .bin = bin, .no_sandbox = env.get("ZMCP_BROWSER_TEST_NO_SANDBOX") != null };
     defer bmod.g.teardown();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

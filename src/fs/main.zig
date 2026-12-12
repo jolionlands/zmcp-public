@@ -165,15 +165,84 @@ fn isAbsolutePath(p: []const u8) bool {
     return p.len > 1 and p[1] == ':' and std.ascii.isAlphabetic(p[0]);
 }
 
-/// True when `p` leaves the working directory: a `..` component, or an
-/// absolute path that is not lexically under cwd. Symlinks are not resolved.
+/// True when `p` leaves the working directory: a `..` component, or a path
+/// whose symlink-resolved location is not under the resolved cwd. Targets that
+/// do not exist yet are resolved through their deepest existing parent, and a
+/// dangling symlink anywhere on the way fails closed. Any resolution error
+/// counts as escaping. All components are followed, including the last.
 fn escapesCwd(alloc: std.mem.Allocator, io: std.Io, p: []const u8) bool {
+    return escapesCwdMode(alloc, io, p, true);
+}
+
+/// Like `escapesCwd`, but the final component is not followed (lstat
+/// semantics) so a symlink itself can be renamed or removed when the link's own
+/// location is inside cwd, whatever it points to.
+fn escapesCwdNoFollow(alloc: std.mem.Allocator, io: std.Io, p: []const u8) bool {
+    return escapesCwdMode(alloc, io, p, false);
+}
+
+fn escapesCwdMode(alloc: std.mem.Allocator, io: std.Io, p: []const u8, follow_final: bool) bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = std.Io.Dir.cwd().realPathFileAlloc(io, ".", a) catch return true;
+    return escapesRoot(a, io, root, p, follow_final);
+}
+
+fn pathInside(root: []const u8, real: []const u8) bool {
+    if (std.mem.eql(u8, real, root)) return true;
+    if (!std.mem.startsWith(u8, real, root)) return false;
+    return root[root.len - 1] == std.fs.path.sep or real[root.len] == std.fs.path.sep;
+}
+
+/// Resolve `abs` through its deepest existing ancestor; null on any failure
+/// or when a dangling symlink is met.
+fn resolveDeepest(a: std.mem.Allocator, io: std.Io, abs: []const u8) ?[]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    var cur: []const u8 = abs;
+    var rest: std.ArrayList([]const u8) = .empty;
+    var guard: usize = 0;
+    while (guard < 4096) : (guard += 1) {
+        if (cwd.realPathFileAlloc(io, cur, a)) |real| {
+            var out: []const u8 = real;
+            var i = rest.items.len;
+            while (i > 0) {
+                i -= 1;
+                out = std.fs.path.join(a, &.{ out, rest.items[i] }) catch return null;
+            }
+            return out;
+        } else |e| switch (e) {
+            error.FileNotFound => {},
+            else => return null,
+        }
+        var lb: [std.fs.max_path_bytes]u8 = undefined;
+        if (cwd.readLink(io, cur, &lb)) |_| return null else |_| {}
+        const base = std.fs.path.basename(cur);
+        const dir = std.fs.path.dirname(cur) orelse return null;
+        if (base.len == 0 or std.mem.eql(u8, dir, cur)) return null;
+        rest.append(a, base) catch return null;
+        cur = dir;
+    }
+    return null;
+}
+
+/// Core confinement check against an already-resolved `root`.
+fn escapesRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, p: []const u8, follow_final: bool) bool {
+    if (p.len == 0 or std.mem.indexOfScalar(u8, p, 0) != null) return true;
     if (hasParentTraversal(p)) return true;
-    if (!isAbsolutePath(p)) return false;
-    const cwd = std.process.currentPathAlloc(io, alloc) catch return true;
-    defer alloc.free(cwd);
-    if (!std.mem.startsWith(u8, p, cwd)) return true;
-    return p.len > cwd.len and p[cwd.len] != '/' and p[cwd.len] != '\\';
+    const joined = if (std.fs.path.isAbsolute(p)) p else std.fs.path.join(a, &.{ root, p }) catch return true;
+    var end = joined.len;
+    while (end > 1 and joined[end - 1] == '/') end -= 1;
+    const trimmed = joined[0..end];
+    const base = std.fs.path.basename(trimmed);
+    if (!follow_final and base.len > 0 and !std.mem.eql(u8, base, ".")) {
+        const dir = std.fs.path.dirname(trimmed) orelse return true;
+        const rd = resolveDeepest(a, io, dir) orelse return true;
+        const full = std.fs.path.join(a, &.{ rd, base }) catch return true;
+        return !pathInside(root, full);
+    }
+    const real = resolveDeepest(a, io, trimmed) orelse return true;
+    return !pathInside(root, real);
 }
 
 fn outsideAllowed(alloc: std.mem.Allocator, io: std.Io, arg: bool) bool {
@@ -601,7 +670,7 @@ fn handleRename(allocator: std.mem.Allocator, io: std.Io, args: std.json.Value) 
     const allow_outside = getBoolArg(args, "allow_outside", false);
 
     if (!outsideAllowed(allocator, io, allow_outside)) {
-        if (escapesCwd(allocator, io, src) or escapesCwd(allocator, io, dst))
+        if (escapesCwdNoFollow(allocator, io, src) or escapesCwdNoFollow(allocator, io, dst))
             return .{ .text = outside_msg, .is_error = true };
         if (hasParentTraversal(src))
             return .{ .text = "error: src path traverses above cwd (use allow_outside=true to override)", .is_error = true };
@@ -626,10 +695,19 @@ fn handleRemove(allocator: std.mem.Allocator, io: std.Io, args: std.json.Value) 
     const recursive = getBoolArg(args, "recursive", false);
     const allow_outside = getBoolArg(args, "allow_outside", false);
 
-    if (!outsideAllowed(allocator, io, allow_outside) and escapesCwd(allocator, io, p))
+    if (!outsideAllowed(allocator, io, allow_outside) and escapesCwdNoFollow(allocator, io, p))
         return .{ .text = outside_msg, .is_error = true };
 
     const cwd = std.Io.Dir.cwd();
+
+    // A symlink is removed as a link, never through its target.
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (cwd.readLink(io, p, &link_buf)) |_| {
+        cwd.deleteFile(io, p) catch |err| {
+            return .{ .text = try std.fmt.allocPrint(allocator, "error: {s}", .{@errorName(err)}), .is_error = true };
+        };
+        return .{ .text = try std.fmt.allocPrint(allocator, "removed: {s}", .{p}) };
+    } else |_| {}
 
     const s = cwd.statFile(io, p, .{}) catch |err| {
         return .{ .text = try std.fmt.allocPrint(allocator, "error stat: {s}", .{@errorName(err)}), .is_error = true };
@@ -985,4 +1063,137 @@ test "read tools and mkdir/touch refuse outside-cwd paths by default" {
     try m5.put(arena, "path", .{ .string = "/tmp/zmcp-should-not-exist-file" });
     const r5 = try handleTouch(arena, io, .{ .object = m5 });
     try std.testing.expect(r5.is_error);
+}
+
+// ---------------------------------------------------------------------------
+// Symlink confinement tests (real temp dirs)
+// ---------------------------------------------------------------------------
+
+const ConfFixture = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    root: []const u8, // real path of <tmp>/root
+    out: []const u8, // real path of <tmp>/out (sibling, outside root)
+
+    fn init(self: *ConfFixture, io: std.Io) !void {
+        self.tmp = std.testing.tmpDir(.{ .iterate = true });
+        self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const a = self.arena.allocator();
+        try self.tmp.dir.createDirPath(io, "root/sub");
+        try self.tmp.dir.createDirPath(io, "out/deep");
+        try self.tmp.dir.writeFile(io, .{ .sub_path = "out/secret.txt", .data = "s" });
+        try self.tmp.dir.writeFile(io, .{ .sub_path = "root/sub/f.txt", .data = "f" });
+        self.root = try self.tmp.dir.realPathFileAlloc(io, "root", a);
+        self.out = try self.tmp.dir.realPathFileAlloc(io, "out", a);
+        // root/in -> root/sub, root/escape -> out, root/escape_file -> out/secret.txt,
+        // root/dangling_out -> out/missing, root/dangling_in -> root/missing
+        try self.tmp.dir.symLink(io, try std.fmt.allocPrint(a, "{s}/sub", .{self.root}), "root/in", .{ .is_directory = true });
+        try self.tmp.dir.symLink(io, self.out, "root/escape", .{ .is_directory = true });
+        try self.tmp.dir.symLink(io, try std.fmt.allocPrint(a, "{s}/secret.txt", .{self.out}), "root/escape_file", .{});
+        try self.tmp.dir.symLink(io, try std.fmt.allocPrint(a, "{s}/missing", .{self.out}), "root/dangling_out", .{});
+        try self.tmp.dir.symLink(io, try std.fmt.allocPrint(a, "{s}/missing", .{self.root}), "root/dangling_in", .{});
+    }
+    fn deinit(self: *ConfFixture) void {
+        self.arena.deinit();
+        self.tmp.cleanup();
+    }
+    fn esc(self: *ConfFixture, io: std.Io, p: []const u8, follow: bool) bool {
+        return escapesRoot(self.arena.allocator(), io, self.root, p, follow);
+    }
+};
+
+test "confinement: plain paths inside and lexical escapes" {
+    const io = std.testing.io;
+    var f: ConfFixture = undefined;
+    try f.init(io);
+    defer f.deinit();
+    try std.testing.expect(!f.esc(io, "sub/f.txt", true));
+    try std.testing.expect(!f.esc(io, "sub/new/dir/x", true)); // not yet existing
+    try std.testing.expect(!f.esc(io, ".", true));
+    try std.testing.expect(f.esc(io, "../out/secret.txt", true));
+    try std.testing.expect(f.esc(io, "sub/../../out", true));
+    try std.testing.expect(f.esc(io, f.out, true)); // absolute outside
+    try std.testing.expect(!f.esc(io, try std.fmt.allocPrint(f.arena.allocator(), "{s}/sub/f.txt", .{f.root}), true));
+    // sibling with the root as string prefix must not pass
+    const sib = try std.fmt.allocPrint(f.arena.allocator(), "{s}-evil/x", .{f.root});
+    try std.testing.expect(f.esc(io, sib, true));
+    try std.testing.expect(f.esc(io, "", true));
+}
+
+test "confinement: symlinks" {
+    const io = std.testing.io;
+    var f: ConfFixture = undefined;
+    try f.init(io);
+    defer f.deinit();
+    // link staying inside is fine
+    try std.testing.expect(!f.esc(io, "in/f.txt", true));
+    try std.testing.expect(!f.esc(io, "in", true));
+    // symlinked parent directory pointing outside, existing and not-yet-existing children
+    try std.testing.expect(f.esc(io, "escape", true));
+    try std.testing.expect(f.esc(io, "escape/secret.txt", true));
+    try std.testing.expect(f.esc(io, "escape/new_file", true));
+    try std.testing.expect(f.esc(io, "escape/new/dir/file", true));
+    try std.testing.expect(f.esc(io, "escape/new_file", false));
+    try std.testing.expect(f.esc(io, "escape/deep", false));
+    // symlink to a file outside
+    try std.testing.expect(f.esc(io, "escape_file", true));
+    // dangling links fail closed when followed, wherever they point
+    try std.testing.expect(f.esc(io, "dangling_out", true));
+    try std.testing.expect(f.esc(io, "dangling_in", true));
+    try std.testing.expect(f.esc(io, "dangling_out/child", true));
+}
+
+test "confinement: no-follow (lstat) semantics for remove/rename" {
+    const io = std.testing.io;
+    var f: ConfFixture = undefined;
+    try f.init(io);
+    defer f.deinit();
+    // the link itself lives inside root, so it may be removed/renamed...
+    try std.testing.expect(!f.esc(io, "escape", false));
+    try std.testing.expect(!f.esc(io, "escape_file", false));
+    try std.testing.expect(!f.esc(io, "dangling_out", false));
+    // ...but nothing may traverse through it
+    try std.testing.expect(f.esc(io, "escape/secret.txt", false));
+    // rename destination through a symlinked parent
+    try std.testing.expect(f.esc(io, "escape/moved", false));
+}
+
+test "fs_remove deletes a symlink, not its target" {
+    const io = std.testing.io;
+    var f: ConfFixture = undefined;
+    try f.init(io);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const link = try std.fmt.allocPrint(a, "{s}/escape", .{f.root});
+    var m: std.json.ObjectMap = .{};
+    try m.put(a, "path", .{ .string = link });
+    try m.put(a, "recursive", .{ .bool = true });
+    try m.put(a, "allow_outside", .{ .bool = true });
+    const r = try handleRemove(a, io, .{ .object = m });
+    try std.testing.expect(!r.is_error);
+    // target tree untouched, link gone
+    try f.tmp.dir.access(io, "out/secret.txt", .{});
+    try std.testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "root/escape", .{}));
+}
+
+test "handlers refuse symlink escape from the process cwd" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Create a link inside the real process cwd pointing at /etc, via a unique name.
+    const cwd = std.Io.Dir.cwd();
+    const name = "zmcp-fs-test-link-escape";
+    cwd.deleteFile(io, name) catch {};
+    cwd.symLink(io, "/etc", name, .{ .is_directory = true }) catch return error.SkipZigTest;
+    defer cwd.deleteFile(io, name) catch {};
+    var m: std.json.ObjectMap = .{};
+    try m.put(a, "path", .{ .string = name ++ "/passwd" });
+    const r = try handleStat(a, io, .{ .object = m });
+    try std.testing.expect(r.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "outside the working directory") != null);
+    var m2: std.json.ObjectMap = .{};
+    try m2.put(a, "path", .{ .string = name ++ "/zmcp-new" });
+    const r2 = try handleTouch(a, io, .{ .object = m2 });
+    try std.testing.expect(r2.is_error);
 }

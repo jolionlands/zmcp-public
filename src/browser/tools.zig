@@ -613,6 +613,7 @@ pub fn evaluate(a: Allocator, _: Io, args: Value) anyerror!ToolResult {
 }
 fn evaluateImpl(a: Allocator, args: Value) Err!ToolResult {
     if (b().settings.no_eval) return b().failf(a, "browser_evaluate is disabled (ZMCP_BROWSER_NO_EVAL=1)", .{});
+    if (!b().settings.allow_eval) return b().failf(a, "browser_evaluate is disabled by default; the operator must set ZMCP_BROWSER_ALLOW_EVAL=1", .{});
     const expr = try need(a, args, "expression");
     if (expr.len > 100_000) return b().failf(a, "expression too long", .{});
     _ = try b().ensure(a);

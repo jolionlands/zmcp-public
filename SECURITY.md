@@ -30,14 +30,21 @@ argument as untrusted input. This file lists what is enforced and what is not.
 - Not every server has a write gate; the README says which do.
 - `destructive` enforcement is opt-in (`ZMCP_NO_DESTRUCTIVE`), not default.
 - `zmcp-fetch`, `zmcp-rss` and `zmcp-browser` do not detect DNS rebinding.
-- Path confinement is lexical or realpath-based per server; `zmcp-fs` does not
-  resolve symlinks. `diff_git_show` does not confine its `repo` argument.
+- Path confinement is realpath-based (symlinks resolved, `..` rejected,
+  not-yet-existing targets resolved via their deepest existing parent) in
+  `zmcp-fs`, `zmcp-pdf`, `zmcp-diff-render` (files and the `diff_git_show`
+  `repo`, root `ZMCP_DIFF_ROOT`; `ZMCP_DIFF_ALLOW_ANY_REPO=1` lifts the repo
+  check). Checks are path-based, so a symlink swapped in between the check and
+  the operation (TOCTOU) is not prevented. `fs_remove` and `fs_rename` act on a
+  symlink itself (lstat semantics) when the link is inside cwd, whatever it
+  points to. `ZMCP_FS_ALLOW_OUTSIDE=1` / `allow_outside` disable fs confinement.
 - Redaction is name- and pattern-based. Secrets under innocuous names or in
   free-form text can still get through in kubernetes, docker and aws output.
 - Secret-named flags nested inside JSON parameter values are not inspected by
   the AWS argument policy.
-- `zmcp-browser` `browser_evaluate` runs page JavaScript and is on by default
-  (`ZMCP_BROWSER_NO_EVAL=1` disables it).
+- `zmcp-browser` `browser_evaluate` runs arbitrary page JavaScript; it is off
+  by default and enabled only with `ZMCP_BROWSER_ALLOW_EVAL=1`
+  (`ZMCP_BROWSER_NO_EVAL=1` forces it off).
 - The gateway's per-server environment table is built from what each server
   reads; add anything missing with `ZMCP_GATEWAY_PASS_ENV`.
 
