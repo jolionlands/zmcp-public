@@ -71,6 +71,7 @@ Every license text below was fetched from the URL given next to it on 2026-09-29
 - Copyright line (verbatim from upstream LICENSE): `Copyright (c) Zig contributors`
 - License text fetched from: <https://raw.githubusercontent.com/ziglang/zig/master/LICENSE> (its text body is word-for-word the MIT text in Part 4)
 - Relates to: all binaries (pure Zig, no libc, no C sources; `build.zig.zon` has no dependencies)
+- Copied source: `src/netcheck/tls_client.zig` is a patched copy of Zig 0.16.0's `lib/std/crypto/tls/Client.zig` (patches marked "zmcp-netcheck patch"), redistributed under the same MIT license.
 
 ## Part 3. Courtesy acknowledgements (no upstream text found; attribution NOT required by the license)
 zmcp reimplements the following projects' tool surface or wire protocol from the outside. An 8-word-shingle and verbatim-line comparison of the zmcp source against a fresh clone of each upstream found no copied code and no more than a handful of shared phrases. They are listed because zmcp's tool names, argument names or behaviour intentionally match theirs.

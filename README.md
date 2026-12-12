@@ -61,14 +61,17 @@ unless the description says "needs".
 |---|---|
 | `zmcp-web-search` | Web search via Brave (`BRAVE_API_KEY`), Tavily (`TAVILY_API_KEY`) or SearXNG (`SEARXNG_URL`). DuckDuckGo HTML scraping is off unless `ZMCP_WEB_SEARCH_ALLOW_DDG_SCRAPE=1` (may violate its terms) |
 | `zmcp-websearch-apis` | Exa, Tavily and Firecrawl in one binary; a provider's tools appear only when its API key is set. Not run against the live APIs |
+| `zmcp-netcheck` | Network diagnostics: DNS lookups (own wire client), TLS certificate and chain check, HTTP timing, TCP port check (max 20 ports, no ranges). Private, loopback and metadata targets are refused after resolving the name, which also blocks DNS rebinding (`ZMCP_NETCHECK_ALLOW_PRIVATE=1` overrides). Tested against local servers only |
 | `zmcp-fetch` | HTTP fetch with content-type-aware extraction. Refuses non-http(s) URLs and loopback, private and link-local hosts (re-checked on every redirect) unless `ZMCP_FETCH_ALLOW_PRIVATE=1`; not DNS-rebinding safe. `max_bytes` is capped at 64 MiB |
 | `zmcp-browser` | Chrome DevTools Protocol automation over a hand-written WebSocket client. See [zmcp-browser](#zmcp-browser) |
+| `zmcp-mcpregistry` | Search the official MCP Registry and show a server's packages, declared env vars (names only) and remotes; `zmcp_alternatives` names the zmcp server that replaces a given upstream one |
 | `zmcp-context7` | Library id resolution and documentation lookup via Context7 |
 | `zmcp-mslearn` | Microsoft Learn search and fetch through Microsoft's hosted MCP endpoint (no key). Untested against the live endpoint |
 | `zmcp-zig-docs` | Zig tool wrappers plus stdlib symbol and file lookup (`ZIG_BIN`, default `zig` on `PATH`). `zig_build` and `zig_test_file` execute Zig code and need `ZMCP_ZIG_DOCS_ALLOW_RUN=1` |
 | `zmcp-zig-packages` | Zig package search over GitHub |
 | `zmcp-package-registry` | npm, PyPI and crates.io queries |
 | `zmcp-compiler-explorer` | godbolt.org: compile, run, diagnostics, optimization analysis, share URLs |
+| `zmcp-osv` | Dependency vulnerability audit via OSV.dev: query a package version, read an advisory, or audit a lockfile (npm, pnpm, yarn, pip, poetry, uv, Cargo, Go, Bundler) confined to `ZMCP_OSV_ROOT`, with CVSS scores and fixed versions. Read-only. Not run against the live API |
 | `zmcp-ai-elements` | Vercel AI Elements registry: browse, fetch, source, install commands |
 | `zmcp-tldr` | tldr-pages fetch and search |
 | `zmcp-huggingface` | Hugging Face Hub models, datasets, papers and model cards |
@@ -123,6 +126,8 @@ unless the description says "needs".
 | `zmcp-todo` | Per-project todo scratchpad |
 | `zmcp-wiki` | Wiki search, note read, backlinks and tag views |
 | `zmcp-tickets` | Ticket, sprint, verify and swarm tools. `verify_run` executes a shell command and needs `ZMCP_TICKETS_ALLOW_EXEC=1` |
+| `zmcp-slack` | Slack Web API (`SLACK_BOT_TOKEN` or `SLACK_USER_TOKEN`): channels, history with names resolved, threads, search (user token), users. Posting and reactions need `ZMCP_SLACK_ALLOW_WRITE=1`; no edit, delete or admin. Not run against a live workspace |
+| `zmcp-atlassian` | Jira and Confluence, Cloud or Server/DC (`JIRA_URL`/`CONFLUENCE_URL` plus API token or personal token): JQL/CQL search, issues and pages rendered as text, transitions. Create/comment/transition/update need `ZMCP_ATLASSIAN_ALLOW_WRITE=1`; updates are marked destructive; no delete tools. Not run against live instances |
 | `zmcp-notion` | Search, pages, blocks as text, data-source queries, comments, users. Writes need `ZMCP_NOTION_ALLOW_WRITE=1` (`NOTION_TOKEN`). Not run against the live API |
 
 ### Media, creative and AI
@@ -135,6 +140,12 @@ unless the description says "needs".
 | `zmcp-minimax` | MiniMax REST: image description, web search, image/speech/music/video generation, quota |
 | `zmcp-llm` | OpenAI-compatible client (Ollama, llama.cpp, LM Studio, vLLM, OpenRouter): chat, models, embeddings with cosine similarity, read-only `ollama_*`. Set `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `ZMCP_LLM_MODEL`. Tested against a local stub only |
 | `zmcp-freejobs` | Provider routing and CLI worker bridge tools (keys read from the environment) |
+
+### Mobile
+
+| Server | Description |
+|---|---|
+| `zmcp-android` | Android devices over `adb` (`ADB_BIN`): devices, screenshots, UI element tree, apps, foreground app, logcat (secrets redacted). Tap, swipe, type, key and launch need `ZMCP_ANDROID_ALLOW_INPUT=1`; no install, uninstall, shell, push or pull. Not run against a real device |
 
 ### Windows desktop
 
